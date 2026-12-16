@@ -25,14 +25,15 @@ import sys
 from pathlib import Path
 from typing import List, Tuple
 
-from PySide6.QtCore import QEvent, QMargins, QPointF, QSettings, Qt
-from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPalette, QShortcut
+from PySide6.QtCore import QEvent, QMargins, QPointF, QSettings, QSize, Qt
+from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPalette, QShortcut
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtPdfWidgets import QPdfView
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel,
-    QLineEdit, QMainWindow, QMessageBox, QPushButton, QRadioButton, QSlider,
-    QSpinBox, QStackedLayout, QStackedWidget, QVBoxLayout, QWidget
+    QLineEdit, QMainWindow, QMessageBox, QProgressDialog, QPushButton,
+    QRadioButton, QSlider, QSpinBox, QStackedLayout, QStackedWidget,
+    QVBoxLayout, QWidget
 )
 from pypdf import PdfReader, PdfWriter
 
@@ -700,6 +701,36 @@ def format_file_size(size_bytes: int) -> str:
         return f"{size_bytes / (1024 * 1024):.2f} MB"
 
 
+def calc_render_pixel_size(point_width: float, point_height: float, dpi: int) -> Tuple[int, int]:
+    """PDF 포인트 크기(72pt = 1inch)와 목표 DPI로 PNG 렌더링 픽셀 크기(width, height) 계산"""
+    scale = max(72, int(dpi)) / 72.0
+    w = max(1, int(round(max(1.0, float(point_width)) * scale)))
+    h = max(1, int(round(max(1.0, float(point_height)) * scale)))
+    return w, h
+
+
+def render_pdf_page_to_png(
+    pdf_doc: QPdfDocument, page_index: int, dpi: int, output_path: str
+) -> Tuple[int, int]:
+    """QPdfDocument의 지정 페이지를 흰 배경 기반 고해상도 PNG 이미지로 저장하고 (width, height) 반환"""
+    pt_size = pdf_doc.pagePointSize(page_index)
+    pw, ph = calc_render_pixel_size(pt_size.width(), pt_size.height(), dpi)
+    rendered = pdf_doc.render(page_index, QSize(pw, ph))
+    if rendered.isNull():
+        raise RuntimeError(f"{page_index + 1}페이지 이미지 렌더링에 실패했습니다.")
+
+    # 배경이 투명한 PDF도 검게 깨지지 않도록 흰색 종이 캔버스에 합성
+    canvas = QImage(rendered.size(), QImage.Format.Format_ARGB32)
+    canvas.fill(Qt.GlobalColor.white)
+    painter = QPainter(canvas)
+    painter.drawImage(0, 0, rendered)
+    painter.end()
+
+    if not canvas.save(output_path, "PNG"):
+        raise OSError(f"PNG 파일 저장에 실패했습니다: {output_path}")
+    return canvas.width(), canvas.height()
+
+
 class DynamicStackedWidget(QStackedWidget):
     """현재 활성화된 페이지만큼의 크기 힌트를 동적으로 반환하는 스택 위젯"""
 
@@ -863,14 +894,23 @@ class PdfExtractorWindow(QMainWindow):
             bright_val = 100
         self.brightness_slider.setValue(bright_val)
 
+        # 저장 형식 설정 복원
+        saved_fmt = settings.value("export_format_idx", 0)
+        try:
+            fmt_idx = int(saved_fmt)
+        except (ValueError, TypeError):
+            fmt_idx = 0
+        if 0 <= fmt_idx < self.format_combo.count():
+            self.format_combo.setCurrentIndex(fmt_idx)
+
         # 드래그 앤 드롭 활성화
         self.setAcceptDrops(True)
 
     def init_ui(self):
         """UI 컴포넌트 초기화 및 배치"""
         self.setWindowTitle("PDF Page Extractor - PDF 페이지 추출기")
-        self.resize(1160, 880)
-        self.setMinimumSize(920, 620)
+        self.resize(1240, 880)
+        self.setMinimumSize(960, 620)
 
         if os.path.exists(ICON_PATH):
             self.setWindowIcon(QIcon(ICON_PATH))
@@ -1067,23 +1107,34 @@ class PdfExtractorWindow(QMainWindow):
         # -------------------------------------------------------------
         self.bottom_bar = BottomControlBar()
 
-        # [3-1. 좌측] 추출 모드 선택
+        # [3-1. 좌측] 추출 모드 및 저장 형식 선택
         left_widget = QWidget()
         l_lay = QHBoxLayout(left_widget)
         l_lay.setContentsMargins(0, 0, 0, 0)
-        l_lay.setSpacing(8)
+        l_lay.setSpacing(6)
 
-        l_lay.addWidget(QLabel("추출 모드:"))
         self.mode_combo = QComboBox()
         self.mode_combo.setFixedHeight(32)
-        self.mode_combo.setMinimumWidth(150)
+        self.mode_combo.setMinimumWidth(134)
+        self.mode_combo.setToolTip("페이지 추출 방식 선택")
         self.mode_combo.addItems([
-            "📑 연속 범위 추출",
-            "🎯 자유 페이지 지정",
-            "✂️ 낱장 전체 분할"
+            "📑 연속 범위",
+            "🎯 자유 지정",
+            "✂️ 낱장 분할"
         ])
         self.mode_combo.setEnabled(False)
         l_lay.addWidget(self.mode_combo)
+
+        self.format_combo = QComboBox()
+        self.format_combo.setFixedHeight(32)
+        self.format_combo.setMinimumWidth(144)
+        self.format_combo.setToolTip("저장 파일 형식 선택 (PDF 무손실 추출 또는 PNG 이미지 변환)")
+        self.format_combo.addItem("📄 PDF", ("pdf", 0))
+        self.format_combo.addItem("🖼️ PNG (150 DPI)", ("png", 150))
+        self.format_combo.addItem("🖼️ PNG (200 DPI)", ("png", 200))
+        self.format_combo.addItem("🖼️ PNG (300 DPI)", ("png", 300))
+        self.format_combo.setEnabled(False)
+        l_lay.addWidget(self.format_combo)
 
         # [3-2. 중앙] 페이지 내비게이션 (화면 정중앙에 고정 배치)
         center_widget = QWidget()
@@ -1098,7 +1149,7 @@ class PdfExtractorWindow(QMainWindow):
         self.page_label = QLabel("0 / 0 페이지")
         self.page_label.setObjectName("pageLabel")
         self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.page_label.setMinimumWidth(110)
+        self.page_label.setMinimumWidth(96)
 
         self.page_spin = QSpinBox()
         self.page_spin.setRange(1, 1)
@@ -1136,7 +1187,7 @@ class PdfExtractorWindow(QMainWindow):
         self.start_page_spin = QSpinBox()
         self.start_page_spin.setRange(1, 1)
         self.start_page_spin.setEnabled(False)
-        self.start_page_spin.setFixedWidth(58)
+        self.start_page_spin.setFixedWidth(66)
         self.start_page_spin.setFixedHeight(30)
         r_lay0.addWidget(self.start_page_spin)
 
@@ -1151,7 +1202,7 @@ class PdfExtractorWindow(QMainWindow):
         self.end_page_spin = QSpinBox()
         self.end_page_spin.setRange(1, 1)
         self.end_page_spin.setEnabled(False)
-        self.end_page_spin.setFixedWidth(58)
+        self.end_page_spin.setFixedWidth(66)
         self.end_page_spin.setFixedHeight(30)
         r_lay0.addWidget(self.end_page_spin)
 
@@ -1278,8 +1329,9 @@ class PdfExtractorWindow(QMainWindow):
         """위젯 시그널과 슬롯 연결"""
         self.open_button.clicked.connect(self.open_pdf_dialog)
 
-        # 모드 전환
+        # 모드 및 저장 형식 전환
         self.mode_combo.currentIndexChanged.connect(self.on_mode_changed)
+        self.format_combo.currentIndexChanged.connect(self.on_format_changed)
 
         # 내비게이션
         self.btn_prev.clicked.connect(self.go_previous_page)
@@ -1341,23 +1393,43 @@ class PdfExtractorWindow(QMainWindow):
         # 도움말
         QShortcut(QKeySequence("F1"), self, self.show_help)
 
+    def current_export_format(self) -> Tuple[str, int]:
+        """현재 선택된 저장 형식 ('pdf', 0) 또는 ('png', dpi) 반환"""
+        data = self.format_combo.currentData()
+        if isinstance(data, tuple) and len(data) == 2:
+            return data[0], int(data[1])
+        return "pdf", 0
+
+    def on_format_changed(self, index: int):
+        """저장 형식 변경 시 버튼 텍스트/스타일 갱신 및 설정 저장"""
+        settings = QSettings("PdfPageExtractor", "Settings")
+        settings.setValue("export_format_idx", index)
+        self.on_mode_changed(self.mode_combo.currentIndex())
+
     def on_mode_changed(self, index: int):
-        """추출 모드 변경 시 스택 위젯 및 저장 버튼 전환"""
+        """추출 모드 및 저장 형식 변경 시 스택 위젯 및 저장 버튼 전환"""
         self.mode_stack.setCurrentIndex(index)
+        fmt, dpi = self.current_export_format()
+        is_png = (fmt == "png")
 
         if index == 0:  # 연속 범위
-            self.btn_save.setText("💾 범위 저장 (Ctrl+S)")
-            self.btn_save.setProperty("mode", "normal")
+            self.btn_save.setText(f"🖼️ PNG 저장 (Ctrl+S)" if is_png else "💾 범위 저장 (Ctrl+S)")
+            self.btn_save.setProperty("mode", "split" if is_png else "normal")
             self.btn_save.setEnabled(self.pdf_path is not None and self.start_page_spin.value() <= self.end_page_spin.value())
         elif index == 1:  # 자유 지정
-            self.btn_save.setText("💾 지정 저장 (Ctrl+S)")
-            self.btn_save.setProperty("mode", "normal")
+            self.btn_save.setText(f"🖼️ PNG 저장 (Ctrl+S)" if is_png else "💾 지정 저장 (Ctrl+S)")
+            self.btn_save.setProperty("mode", "split" if is_png else "normal")
             pages, err = parse_page_ranges(self.custom_input.text(), self.total_pages) if self.pdf_path else ([], "error")
             self.btn_save.setEnabled(self.pdf_path is not None and len(pages) > 0 and not err)
         elif index == 2:  # 낱장 분할
-            self.btn_save.setText("✂️ 낱장 분할 저장")
+            self.btn_save.setText("🖼️ PNG 일괄 저장" if is_png else "✂️ 낱장 분할 저장")
             self.btn_save.setProperty("mode", "split")
             self.btn_save.setEnabled(self.pdf_path is not None)
+
+        if is_png:
+            self.btn_save.setToolTip(f"선택한 페이지를 {dpi} DPI 고화질 PNG 이미지로 저장합니다 (Ctrl+S)")
+        else:
+            self.btn_save.setToolTip("선택한 페이지를 원본 무손실 PDF 파일로 저장합니다 (Ctrl+S)")
 
         # 스타일 리프레시
         self.btn_save.style().unpolish(self.btn_save)
@@ -1472,6 +1544,7 @@ class PdfExtractorWindow(QMainWindow):
         self.brightness_slider.setEnabled(enabled)
 
         self.mode_combo.setEnabled(enabled)
+        self.format_combo.setEnabled(enabled)
 
         self.page_spin.setEnabled(enabled)
         self.btn_prev.setEnabled(enabled)
@@ -1763,7 +1836,7 @@ class PdfExtractorWindow(QMainWindow):
                 self.btn_save.setEnabled(False)
 
     def save_range_pages(self):
-        """연속 범위 추출 저장"""
+        """연속 범위 추출 저장 (PDF 또는 PNG)"""
         if not self.pdf_path:
             return
         start = self.start_page_spin.value()
@@ -1773,8 +1846,12 @@ class PdfExtractorWindow(QMainWindow):
             return
 
         indices = list(range(start - 1, end))
-        default_name = f"{self.pdf_path.stem}_{start}-{end}.pdf"
-        self._write_extracted_pdf(indices, default_name, f"{start}~{end} 페이지 ({len(indices)}장)")
+        fmt, dpi = self.current_export_format()
+        if fmt == "png":
+            self._write_extracted_pngs(indices, dpi, f"{start}~{end} 페이지 ({len(indices)}장)")
+        else:
+            default_name = f"{self.pdf_path.stem}_{start}-{end}.pdf"
+            self._write_extracted_pdf(indices, default_name, f"{start}~{end} 페이지 ({len(indices)}장)")
 
     # -------------------------------------------------------------
     # 모드 1: 자유 페이지 지정
@@ -1817,7 +1894,7 @@ class PdfExtractorWindow(QMainWindow):
                 self.btn_save.setEnabled(len(pages) > 0)
 
     def save_custom_pages(self):
-        """자유 지정 페이지 추출 저장"""
+        """자유 지정 페이지 추출 저장 (PDF 또는 PNG)"""
         if not self.pdf_path:
             return
         text = self.custom_input.text().strip()
@@ -1826,14 +1903,18 @@ class PdfExtractorWindow(QMainWindow):
             QMessageBox.warning(self, "페이지 형식 오류", err or "추출할 페이지를 입력하세요.")
             return
 
-        default_name = f"{self.pdf_path.stem}_custom_{len(pages)}p.pdf"
-        self._write_extracted_pdf(pages, default_name, f"지정된 {len(pages)}개 페이지")
+        fmt, dpi = self.current_export_format()
+        if fmt == "png":
+            self._write_extracted_pngs(pages, dpi, f"지정된 {len(pages)}개 페이지")
+        else:
+            default_name = f"{self.pdf_path.stem}_custom_{len(pages)}p.pdf"
+            self._write_extracted_pdf(pages, default_name, f"지정된 {len(pages)}개 페이지")
 
     # -------------------------------------------------------------
     # 모드 2: 낱장 분할
     # -------------------------------------------------------------
     def save_split_pages(self):
-        """각 페이지를 1페이지짜리 PDF 파일로 낱장 분할 저장"""
+        """각 페이지를 1페이지짜리 PDF 또는 개별 PNG 이미지로 낱장 분할 저장"""
         if not self.pdf_path:
             return
 
@@ -1846,6 +1927,11 @@ class PdfExtractorWindow(QMainWindow):
                 QMessageBox.warning(self, "오류", "연속 범위 모드의 시작 페이지가 끝 페이지보다 큽니다.")
                 return
             indices = list(range(start - 1, end))
+
+        fmt, dpi = self.current_export_format()
+        if fmt == "png":
+            self._write_extracted_pngs(indices, dpi, f"총 {len(indices)}페이지", force_folder=True)
+            return
 
         target_dir = QFileDialog.getExistingDirectory(
             self, "분할된 PDF 파일을 저장할 폴더 선택", str(self.pdf_path.parent)
@@ -1924,6 +2010,108 @@ class PdfExtractorWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "저장 실패", f"저장 중 오류 발생:\n{e}")
 
+    # -------------------------------------------------------------
+    # 공통 PNG 이미지 렌더링 & 저장 헬퍼
+    # -------------------------------------------------------------
+    def _write_extracted_pngs(
+        self,
+        page_indices: List[int],
+        dpi: int,
+        summary_desc: str,
+        force_folder: bool = False,
+    ):
+        """선택된 페이지들을 지정 DPI의 고해상도 PNG 이미지로 저장 (1장=파일 저장, 다수=폴더 일괄 저장)"""
+        if not page_indices or not self.pdf_path:
+            return
+
+        stem = self.pdf_path.stem
+
+        # 1장만 저장할 때는 단일 파일 저장 대화상자
+        if len(page_indices) == 1 and not force_folder:
+            idx = page_indices[0]
+            default_name = f"{stem}_page_{idx + 1:03d}.png"
+            save_path, _ = QFileDialog.getSaveFileName(
+                self,
+                "PNG 이미지 저장",
+                str(self.pdf_path.parent / default_name),
+                "PNG 이미지 (*.png)",
+            )
+            if not save_path:
+                return
+            if not save_path.lower().endswith(".png"):
+                save_path += ".png"
+
+            try:
+                w, h = render_pdf_page_to_png(self.pdf_document, idx, dpi, save_path)
+                QMessageBox.information(
+                    self,
+                    "PNG 저장 완료",
+                    f"{idx + 1}페이지를 PNG 이미지로 저장했습니다!\n\n"
+                    f"해상도: {w:,} × {h:,} px ({dpi} DPI)\n"
+                    f"저장 파일:\n{save_path}",
+                )
+                self.statusBar().showMessage(f"PNG 저장 성공: {save_path} ({w}×{h})", 5000)
+            except Exception as e:
+                QMessageBox.critical(self, "PNG 저장 실패", f"PNG 저장 중 오류가 발생했습니다:\n{e}")
+            return
+
+        # 2장 이상(또는 낱장 분할 모드): 대상 폴더 선택 후 진행률 표시하며 일괄 저장
+        target_dir = QFileDialog.getExistingDirectory(
+            self,
+            f"PNG 이미지 ({dpi} DPI)를 저장할 폴더 선택",
+            str(self.pdf_path.parent),
+        )
+        if not target_dir:
+            return
+
+        total = len(page_indices)
+        progress = QProgressDialog(
+            f"PNG 이미지 변환 중... (0 / {total})", "취소", 0, total, self
+        )
+        progress.setWindowTitle(f"PNG 이미지 저장 ({dpi} DPI)")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumWidth(380)
+        progress.setMinimumDuration(200)
+
+        saved_count = 0
+        cancelled = False
+        try:
+            for step, idx in enumerate(page_indices, start=1):
+                if progress.wasCanceled():
+                    cancelled = True
+                    break
+
+                out_name = f"{stem}_page_{idx + 1:03d}.png"
+                out_path = os.path.join(target_dir, out_name)
+                progress.setLabelText(f"PNG 이미지 변환 중... ({step} / {total})\n{out_name}")
+                QApplication.processEvents()
+
+                render_pdf_page_to_png(self.pdf_document, idx, dpi, out_path)
+                saved_count += 1
+                progress.setValue(step)
+                QApplication.processEvents()
+        except Exception as e:
+            progress.close()
+            QMessageBox.critical(self, "PNG 저장 실패", f"PNG 변환 중 오류가 발생했습니다:\n{e}")
+            return
+        finally:
+            progress.close()
+
+        if cancelled:
+            QMessageBox.information(
+                self,
+                "PNG 저장 취소됨",
+                f"사용자에 의해 중단되었습니다.\n중단 전까지 {saved_count}장의 PNG 파일이 저장되었습니다.\n\n저장 경로:\n{target_dir}",
+            )
+            self.statusBar().showMessage(f"PNG 저장 취소됨 ({saved_count}장 저장)", 4000)
+        else:
+            QMessageBox.information(
+                self,
+                "PNG 일괄 저장 완료",
+                f"{summary_desc}을(를) {dpi} DPI PNG 이미지({saved_count}장)로 저장했습니다!\n\n저장 경로:\n{target_dir}",
+            )
+            self.statusBar().showMessage(f"PNG 저장 완료: {saved_count}개 파일 ({dpi} DPI)", 5000)
+
     def show_help(self):
         """도움말 대화상자 표시"""
         help_text = (
@@ -1931,9 +2119,10 @@ class PdfExtractorWindow(QMainWindow):
             "[주요 기능]\n"
             "  1. 연속 범위 추출: 시작/끝 번호 지정 후 일괄 추출\n"
             "  2. 자유 페이지 지정: '1, 3, 5-8' 처럼 원하는 페이지만 골라 추출\n"
-            "  3. 낱장 전체 분할: 각 페이지를 1페이지짜리 PDF로 개별 저장\n"
-            "  4. 드래그 앤 드롭: 파일 탐색기에서 창으로 PDF를 끌어다 놓아 열기\n"
-            "  5. 다크/라이트 모드: 우측 상단 버튼 또는 F6 키로 언제든 전환\n\n"
+            "  3. 낱장 전체 분할: 각 페이지를 1페이지짜리 PDF 또는 PNG로 개별 저장\n"
+            "  4. 저장 형식 선택: 무손실 PDF 또는 고화질 PNG(150/200/300 DPI) 이미지 저장\n"
+            "  5. 드래그 앤 드롭: 파일 탐색기에서 창으로 PDF를 끌어다 놓아 열기\n"
+            "  6. 다크/라이트 모드: 우측 상단 버튼 또는 F6 키로 언제든 전환\n\n"
             "[단축키 안내]\n"
             "  Ctrl + O         : PDF 파일 열기\n"
             "  Ctrl + S         : 현재 선택된 페이지 저장/추출\n"
